@@ -28,6 +28,6 @@ class LogicTest {
         val models = (0 until 120).map { "model-$it" }
         assertEquals(models.take(50), selectBatch(models, 50, 0))
         assertEquals(models.drop(50).take(50), selectBatch(models, 50, 1))
-        assertEquals(models.drop(100) + models.take(10), selectBatch(models, 50, 2))
+        assertEquals(models.drop(100) + models.take(30), selectBatch(models, 50, 2))
     }
 }

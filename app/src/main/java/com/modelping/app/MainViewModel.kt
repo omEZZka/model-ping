@@ -89,6 +89,7 @@ class MainViewModel(private val store: ProviderStore) : ViewModel() {
         val next = if (providers.any { it.id == clean.id }) providers.map { if (it.id == clean.id) clean else it } else providers + clean
         store.save(next)
         _state.update { it.copy(providers = next, selectedId = clean.id, message = null) }
+        if (clean.enabled && clean.apiKey.isNotBlank()) refresh()
     }
 
     fun deleteProvider(id: String) {

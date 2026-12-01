@@ -6,19 +6,22 @@ data class Provider(
     val baseUrl: String,
     val apiKey: String = "",
     val enabled: Boolean = true,
+    val customModels: List<String> = emptyList(),
 )
 
 data class ModelResult(
     val model: String,
     val latencyMs: Long? = null,
     val error: String? = null,
-    val answer: String? = null,
 )
 
 data class ProbeReport(
     val providerId: String,
+    val models: List<String> = emptyList(),
     val results: List<ModelResult> = emptyList(),
     val error: String? = null,
+    val rateLimitedUntil: Long? = null,
+    val lastRunAt: Long? = null,
 )
 
 data class PingUiState(
@@ -32,6 +35,12 @@ data class PingUiState(
     val nextRunAt: Long? = null,
     val message: String? = null,
 )
+
+class HttpException(
+    val code: Int,
+    message: String,
+    val retryAfterMs: Long? = null,
+) : java.io.IOException(message)
 
 fun defaultProviders(): List<Provider> = listOf(
     Provider("openai", "OpenAI", "https://api.openai.com/v1"),
@@ -48,6 +57,13 @@ fun sortResults(results: List<ModelResult>): List<ModelResult> = results.sortedW
         .thenBy { it.latencyMs ?: Long.MAX_VALUE }
         .thenBy { it.model.lowercase() },
 )
+
+fun selectBatch(models: List<String>, max: Int, offset: Int): List<String> {
+    if (models.isEmpty() || max <= 0) return emptyList()
+    if (models.size <= max) return models
+    val start = ((offset % models.size) + models.size) % models.size
+    return List(max.coerceAtMost(models.size)) { models[(start + it) % models.size] }
+}
 
 fun endpoint(baseUrl: String, path: String): String =
     baseUrl.trim().trimEnd('/') + "/" + path.trimStart('/')

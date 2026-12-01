@@ -61,7 +61,7 @@ fun sortResults(results: List<ModelResult>): List<ModelResult> = results.sortedW
 fun selectBatch(models: List<String>, max: Int, offset: Int): List<String> {
     if (models.isEmpty() || max <= 0) return emptyList()
     if (models.size <= max) return models
-    val start = ((offset % models.size) + models.size) % models.size
+    val start = ((offset * max % models.size) + models.size) % models.size
     return List(max.coerceAtMost(models.size)) { models[(start + it) % models.size] }
 }
 

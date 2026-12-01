@@ -99,7 +99,7 @@ fun ModelPingApp(viewModel: MainViewModel) {
                     selectedId = state.selectedId,
                     onSelect = viewModel::select,
                     onRefresh = viewModel::refresh,
-                    onClear = { selectedId?.let(viewModel::clearResults) },
+                    onClear = { state.selectedId?.let(viewModel::clearResults) },
                 )
             }
         }

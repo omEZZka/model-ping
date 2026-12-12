@@ -118,7 +118,7 @@ class ProbeEngine {
             .post(reqJson.toString().toRequestBody("application/json".toMediaType()))
             .build()
 
-        val startTime = System.currentTimeMillis()
+        val startTime = System.nanoTime()
         return withContext(Dispatchers.IO) {
             val call = client.newCall(request)
             try {
@@ -133,8 +133,13 @@ class ProbeEngine {
                         System.currentTimeMillis()
                     )
                 }
-                val reader = BufferedReader(InputStreamReader(response.body!!.byteStream()))
+                val respBody = response.body ?: run {
+                    response.close()
+                    return@withContext ProbeResult(modelId, provider.id, provider.name, "FAIL", null, null, null, 0, "Пустое тело ответа", System.currentTimeMillis())
+                }
+                val reader = BufferedReader(InputStreamReader(respBody.byteStream()))
                 val sb = StringBuilder()
+                var rawAll = ""
                 var firstTokenTime: Long? = null
                 var lastTokenTime: Long? = null
                 var tokenCount = 0
@@ -142,10 +147,13 @@ class ProbeEngine {
                 var finishReason: String? = null
 
                 var line: String?
+                var sawSse = false
                 while (reader.readLine().also { line = it } != null) {
                     val l = line!!
+                    rawAll = (if (rawAll.isBlank()) "" else rawAll) + l
                     if (!l.startsWith("data:")) continue
                     val data = l.substring(5).trim()
+                    sawSse = true
                     if (data == "[DONE]") break
                     try {
                         val json = JSONObject(data)
@@ -169,9 +177,23 @@ class ProbeEngine {
                 }
                 response.close()
 
+                if (!sawSse && sb.isEmpty() && rawAll.isNotBlank()) {
+                    // Провайдер проигнорировал stream и вернул обычный JSON
+                    try {
+                        val json = JSONObject(rawAll)
+                        json.optJSONObject("usage")?.let { u -> usageTokens = u.optInt("completion_tokens", 0).takeIf { it > 0 } }
+                        val choices = json.optJSONArray("choices")
+                        if (choices != null && choices.length() > 0) {
+                            val c = choices.getJSONObject(0)
+                            c.optString("finish_reason").takeIf { it.isNotEmpty() && it != "null" }?.let { finishReason = it }
+                            sb.append(c.optJSONObject("message")?.optString("content") ?: "")
+                        }
+                    } catch (_: Exception) {}
+                }
+
                 val text = sb.toString()
-                val totalTimeMs = System.currentTimeMillis() - startTime
-                val ttftMs = firstTokenTime?.let { (it - startTime * 1_000_000L) / 1_000_000L }
+                val totalTimeMs = (System.nanoTime() - startTime) / 1_000_000
+                val ttftMs = firstTokenTime?.let { (it - startTime) / 1_000_000L }
                 val actualTokens = usageTokens ?: estimateTokens(text)
                 val genTimeMs = if (firstTokenTime != null && lastTokenTime != null)
                     (lastTokenTime!! - firstTokenTime!!) / 1_000_000L else 0L

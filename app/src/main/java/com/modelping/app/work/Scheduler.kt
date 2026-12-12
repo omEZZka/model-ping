@@ -8,6 +8,7 @@ object Scheduler {
     const val UNIQUE_PROBE = "probe"
     const val UNIQUE_AUTO = "auto-probe"
     const val KEY_MANUAL = "manual"
+    const val TAG_MANUAL = "manual-probe"
 
     private val constraints = Constraints.Builder()
         .setRequiredNetworkType(NetworkType.CONNECTED)
@@ -29,6 +30,7 @@ object Scheduler {
             UNIQUE_PROBE,
             ExistingWorkPolicy.REPLACE,
             OneTimeWorkRequestBuilder<ProbeWorker>()
+                .addTag(TAG_MANUAL)
                 .setConstraints(constraints)
                 .setInputData(workDataOf(KEY_MANUAL to true))
                 .build()

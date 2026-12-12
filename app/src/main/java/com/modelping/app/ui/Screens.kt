@@ -102,7 +102,6 @@ fun ModelsScreen(vm: MainViewModel) {
     val provider = state.providers.find { it.id == selectedProviderId }
     val results = state.results.associateBy { "${it.providerId}::${it.modelId}" }
     var menuOpen by remember { mutableStateOf(false) }
-    var probeRunning by remember { mutableStateOf(false) }
 
     Column(Modifier.fillMaxSize().padding(16.dp)) {
         Text("Модели", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
@@ -121,10 +120,9 @@ fun ModelsScreen(vm: MainViewModel) {
         Spacer(Modifier.height(8.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(
-                onClick = { probeRunning = true; vm.runNow(); },
-                enabled = !probeRunning,
+                onClick = { vm.runNow() },
                 modifier = Modifier.weight(1f)
-            ) { Text("Прозвонить сейчас") }
+            ) { Text(if (state.probingModel != null) "Прозвон идёт…" else "Прозвонить сейчас") }
             OutlinedButton(
                 onClick = { scope.launch { provider?.let { vm.fetchModels(it) } } },
                 enabled = provider != null

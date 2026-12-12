@@ -30,12 +30,22 @@ class MainViewModel(private val context: Context, private val engine: ProbeEngin
 
     init {
         refresh()
+        scheduleAuto()
         viewModelScope.launch {
             engine.state.collect { s ->
                 _state.update {
                     it.copy(isProbing = s.isProbing, probingModel = s.probingModel, engineLogs = s.logs)
                 }
             }
+        }
+        // Наблюдение за прогрессом WorkManager (ручной запуск)
+        viewModelScope.launch {
+            androidx.work.WorkManager.getInstance(context)
+                .getWorkInfosByTagFlow(Scheduler.TAG_MANUAL)
+                .collect { infos ->
+                    val done = infos.any { it.state == androidx.work.WorkInfo.State.SUCCEEDED || it.state == androidx.work.WorkInfo.State.FAILED }
+                    if (done) _state.update { it.copy(probingModel = null) }
+                }
         }
         // Живое обновление результатов, пока воркер работает в фоне
         viewModelScope.launch {
@@ -47,12 +57,12 @@ class MainViewModel(private val context: Context, private val engine: ProbeEngin
     }
 
     private fun refresh() {
+        val providers = store.loadProviders()
+        val favorites = store.loadFavorites()
+        val results = store.loadResults()
+        val models = buildModelList(providers, favorites, results)
         _state.update {
-            val providers = store.loadProviders()
-            val favorites = store.loadFavorites()
-            val results = store.loadResults()
-            val models = buildModelList(providers, favorites, results)
-            AppState(
+            it.copy(
                 providers = providers,
                 results = results,
                 favorites = favorites,
@@ -115,6 +125,9 @@ class MainViewModel(private val context: Context, private val engine: ProbeEngin
 
     fun runNow() {
         Scheduler.runNow(context)
+        // Ручной запуск сбрасывает таймер автопрозвона
+        val s = store.loadSettings()
+        Scheduler.scheduleAuto(context, s.intervalMinutes, s.autoProbe)
         _state.update { it.copy(probingModel = "запуск…") }
     }
 

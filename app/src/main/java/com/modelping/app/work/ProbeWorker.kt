@@ -32,7 +32,9 @@ class ProbeWorker(
             return Result.success()
         }
 
-        setForeground(foregroundInfo("Прозвон ${favorites.size} избранных моделей…"))
+        try {
+            setForeground(foregroundInfo("Прозвон ${favorites.size} избранных моделей…"))
+        } catch (_: Exception) { /* без foreground — всё равно работаем */ }
 
         val priorResults = store.loadResults().toMutableList()
         engine.probeAll(providers, favorites, settings) { result ->

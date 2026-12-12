@@ -20,7 +20,11 @@ class Store(context: Context) {
     }
 
     fun loadProviders(): List<Provider> {
-        val raw = prefs.getString("providers", null) ?: return defaultProviders()
+        val raw = prefs.getString("providers", null) ?: run {
+            val defaults = defaultProviders()
+            saveProviders(defaults)
+            return defaults
+        }
         return try {
             val arr = JSONArray(raw)
             buildList {

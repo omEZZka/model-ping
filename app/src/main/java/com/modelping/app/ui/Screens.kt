@@ -13,6 +13,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.modelping.app.MainViewModel
+import com.modelping.app.data.ModelInfo
 import com.modelping.app.data.Provider
 import kotlinx.coroutines.launch
 
@@ -97,68 +98,112 @@ private fun ProviderDialog(initial: Provider?, onDismiss: () -> Unit, onSave: (P
 fun ModelsScreen(vm: MainViewModel) {
     val state by vm.state.collectAsState()
     val scope = rememberCoroutineScope()
-    var selectedProviderId by remember { mutableStateOf(state.providers.firstOrNull()?.id ?: "") }
-    LaunchedEffect(state.providers) {
-        if (selectedProviderId.isBlank() || state.providers.none { it.id == selectedProviderId }) {
-            selectedProviderId = state.providers.firstOrNull()?.id ?: ""
-        }
-    }
+    var selectedProviderId by remember { mutableStateOf(ALL_PROVIDERS) }
+    var query by remember { mutableStateOf("") }
+    var sort by remember { mutableStateOf(ModelSort.NAME) }
+    var menuOpen by remember { mutableStateOf(false) }
+    var sortOpen by remember { mutableStateOf(false) }
+
     val provider = state.providers.find { it.id == selectedProviderId }
     LaunchedEffect(selectedProviderId) {
         val p = provider ?: return@LaunchedEffect
         if (p.models.isEmpty() && p.apiKey.isNotBlank()) vm.fetchModels(p)
     }
-    val results = state.results.associateBy { "${it.providerId}::${it.modelId}" }
-    var menuOpen by remember { mutableStateOf(false) }
 
-    Column(Modifier.fillMaxSize().padding(16.dp)) {
+    val filtered = state.models
+        .filter { selectedProviderId == ALL_PROVIDERS || it.providerId == selectedProviderId }
+        .filter { query.isBlank() || it.id.contains(query, true) || it.providerName.contains(query, true) }
+    val models = when (sort) {
+        ModelSort.NAME -> filtered.sortedBy { it.id.lowercase() }
+        ModelSort.PROVIDER -> filtered.sortedWith(compareBy({ it.providerName.lowercase() }, { it.id.lowercase() }))
+        ModelSort.TTFT -> filtered.sortedWith(compareBy({ it.lastResult?.ttftMs == null }, { it.lastResult?.ttftMs ?: Long.MAX_VALUE }))
+        ModelSort.SPEED -> filtered.sortedByDescending { it.lastResult?.tokPerSec ?: -1.0 }
+        ModelSort.STATUS -> filtered.sortedWith(compareBy({ statusRank(it.lastResult?.status) }, { it.id.lowercase() }))
+        ModelSort.FAVORITE -> filtered.sortedWith(compareByDescending<ModelInfo> { it.isFavorite }.thenBy { it.id.lowercase() })
+    }
+
+    Column(Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
         Text("Модели", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
         Spacer(Modifier.height(8.dp))
         Text("★ — избранное. Только избранные попадают в виджет и прозваниваются автоматически.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(8.dp))
 
-        Box {
-            OutlinedButton(onClick = { menuOpen = true }, Modifier.fillMaxWidth()) { Text(provider?.name ?: "Выберите провайдера") }
-            DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
-                state.providers.forEach { p ->
-                    DropdownMenuItem(text = { Text(p.name) }, onClick = { selectedProviderId = p.id; menuOpen = false })
+        OutlinedTextField(
+            value = query,
+            onValueChange = { query = it },
+            label = { Text("Поиск по модели или провайдеру") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Spacer(Modifier.height(8.dp))
+
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Box(Modifier.weight(1f)) {
+                OutlinedButton(onClick = { menuOpen = true }, Modifier.fillMaxWidth()) {
+                    Text(provider?.name ?: "Все провайдеры", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                    DropdownMenuItem(text = { Text("Все провайдеры") }, onClick = { selectedProviderId = ALL_PROVIDERS; menuOpen = false })
+                    state.providers.forEach { p ->
+                        DropdownMenuItem(text = { Text(p.name) }, onClick = { selectedProviderId = p.id; menuOpen = false })
+                    }
+                }
+            }
+            Box(Modifier.weight(1f)) {
+                OutlinedButton(onClick = { sortOpen = true }, Modifier.fillMaxWidth()) {
+                    Text(sort.label, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                DropdownMenu(expanded = sortOpen, onDismissRequest = { sortOpen = false }) {
+                    ModelSort.entries.forEach { mode ->
+                        DropdownMenuItem(text = { Text(mode.label) }, onClick = { sort = mode; sortOpen = false })
+                    }
                 }
             }
         }
+
         state.message?.let { msg ->
             Text(msg, style = MaterialTheme.typography.bodySmall,
                 color = if (msg.startsWith("Не удалось")) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
         }
         Spacer(Modifier.height(8.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(
-                onClick = { vm.runNow() },
-                modifier = Modifier.weight(1f)
-            ) { Text(if (state.probingModel != null) "Прозвон идёт…" else "Прозвонить сейчас") }
+            Button(onClick = { vm.runNow() }, modifier = Modifier.weight(1f)) {
+                Text(if (state.probingModel != null) "Прозвон идёт…" else "Прозвонить сейчас")
+            }
             OutlinedButton(
                 onClick = { scope.launch { provider?.let { vm.fetchModels(it) } } },
                 enabled = provider != null
-            ) { Text("Обновить список") }
+            ) { Text("Обновить") }
         }
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(8.dp))
+        Text("Показано ${models.size} · избранных ${state.favorites.size}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
 
-        val models = state.models.filter { it.providerId == selectedProviderId }
         if (models.isEmpty()) {
-            Text("Нажмите «Обновить список» — модели подтянутся из /models. Либо добавьте вручную в настройках провайдера.", color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Spacer(Modifier.height(12.dp))
+            Text(
+                if (query.isNotBlank()) "Ничего не найдено по запросу «$query»"
+                else "Список пуст. Выберите провайдера и нажмите «Обновить» — модели подтянутся из /models. Можно добавить вручную в настройках провайдера.",
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
         } else {
-            LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                items(models) { m ->
-                    val r = results["${m.providerId}::${m.id}"]
-                    val favKey = "${m.providerId}::${m.id}"
+            LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp), contentPadding = PaddingValues(vertical = 12.dp)) {
+                items(models, key = { "${it.providerId}::${it.id}" }) { m ->
+                    val r = m.lastResult
                     Card(Modifier.fillMaxWidth()) {
                         Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                            IconButton(onClick = { vm.toggleFavorite(favKey) }) {
-                                Text(if (m.isFavorite) "★" else "☆", style = MaterialTheme.typography.titleLarge, color = if (m.isFavorite) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
+                            IconButton(onClick = { vm.toggleFavorite("${m.providerId}::${m.id}") }) {
+                                Text(if (m.isFavorite) "★" else "☆", style = MaterialTheme.typography.titleLarge,
+                                    color = if (m.isFavorite) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                             Column(Modifier.weight(1f)) {
                                 Text(m.id, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text("Провайдер: ${m.providerName}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 if (r != null) {
-                                    val color = when (r.status) { "OK" -> MaterialTheme.colorScheme.primary; "WARN" -> MaterialTheme.colorScheme.tertiary; else -> MaterialTheme.colorScheme.error }
+                                    val color = when (r.status) {
+                                        "OK" -> MaterialTheme.colorScheme.primary
+                                        "WARN" -> MaterialTheme.colorScheme.tertiary
+                                        else -> MaterialTheme.colorScheme.error
+                                    }
                                     Text(
                                         "${r.status} · TTFT ${r.ttftMs?.toString() ?: "—"} мс · ${r.tokPerSec?.let { "%.1f tok/s".format(it) } ?: "—"} · ${r.totalTokens ?: "—"} ток · маркеры ${r.markersFound}/3${r.error?.let { " · $it" } ?: ""}",
                                         style = MaterialTheme.typography.bodySmall, color = color
@@ -173,6 +218,25 @@ fun ModelsScreen(vm: MainViewModel) {
             }
         }
     }
+}
+
+private const val ALL_PROVIDERS = "__all__"
+
+private enum class ModelSort(val label: String) {
+    NAME("Сортировка: имя"),
+    PROVIDER("Сортировка: провайдер"),
+    TTFT("Сортировка: TTFT"),
+    SPEED("Сортировка: tok/s"),
+    STATUS("Сортировка: статус"),
+    FAVORITE("Сортировка: избранные"),
+}
+
+private fun statusRank(status: String?): Int = when (status) {
+    "OK" -> 0
+    "WARN" -> 1
+    "FAIL" -> 2
+    null -> 3
+    else -> 4
 }
 
 @Composable

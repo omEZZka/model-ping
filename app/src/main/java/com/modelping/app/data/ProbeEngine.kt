@@ -21,11 +21,13 @@ data class Provider(
     val baseUrl: String,
     val apiKey: String = "",
     val enabled: Boolean = true,
-    val customModels: String = ""
+    val customModels: String = "",
+    val models: List<String> = emptyList()
 ) {
     fun toJson() = JSONObject().apply {
         put("id", id); put("name", name); put("baseUrl", baseUrl)
         put("apiKey", apiKey); put("enabled", enabled); put("customModels", customModels)
+        put("models", JSONArray().apply { models.forEach { put(it) } })
     }
     companion object {
         fun fromJson(o: JSONObject) = Provider(
@@ -34,10 +36,13 @@ data class Provider(
             baseUrl = o.optString("baseUrl"),
             apiKey = o.optString("apiKey"),
             enabled = o.optBoolean("enabled", true),
-            customModels = o.optString("customModels")
+            customModels = o.optString("customModels"),
+            models = o.optJSONArray("models")?.let { a -> (0 until a.length()).mapNotNull { a.optString(it).takeIf { m -> m.isNotBlank() } } } ?: emptyList()
         )
     }
 }
+
+data class FetchResult(val models: List<String> = emptyList(), val error: String? = null)
 
 data class ModelInfo(
     val id: String,
@@ -238,8 +243,7 @@ class ProbeEngine {
         for (p in providers.filter { it.enabled && it.apiKey.isNotBlank() }) {
             val favModels = favorites.filter { it.startsWith("${p.id}::") }
                 .map { it.substringAfter("::") }
-            val all = (favModels + p.customModels.split(",").map { it.trim() }.filter { it.isNotEmpty() }).distinct()
-            for (m in all) targets.add(p to m)
+            for (m in favModels.distinct()) targets.add(p to m)
         }
         state.update { it.copy(isProbing = true, completed = 0, total = targets.size) }
         log("Начинаем прозвон: ${targets.size} моделей")
@@ -258,25 +262,41 @@ class ProbeEngine {
         log("Прозвон завершён")
     }
 
-    suspend fun fetchModels(provider: Provider): List<String> {
-        return withContext(Dispatchers.IO) {
-            val url = provider.baseUrl.trimEnd('/') + "/models"
-            val request = Request.Builder()
-                .url(url)
-                .addHeader("Authorization", "Bearer ${provider.apiKey}")
-                .build()
+    suspend fun fetchModels(provider: Provider): FetchResult = withContext(Dispatchers.IO) {
+        if (provider.apiKey.isBlank()) return@withContext FetchResult(error = "API key не задан")
+        val url = provider.baseUrl.trimEnd('/') + "/models"
+        val request = Request.Builder()
+            .url(url)
+            .addHeader("Authorization", "Bearer ${provider.apiKey}")
+            .build()
+        try {
             val response = client.newCall(request).execute()
-            if (!response.isSuccessful) { response.close(); return@withContext emptyList() }
-            val body = response.body?.string() ?: run { response.close(); return@withContext emptyList() }
+            val body = response.body?.string().orEmpty()
+            if (!response.isSuccessful) {
+                response.close()
+                return@withContext FetchResult(error = "HTTP ${response.code}: ${body.take(200).ifBlank { response.message }}")
+            }
             response.close()
-            try {
-                val data = JSONObject(body).optJSONArray("data") ?: return@withContext emptyList()
-                buildList {
-                    for (i in 0 until data.length()) {
-                        data.optJSONObject(i)?.optString("id")?.takeIf { it.isNotEmpty() }?.let { add(it) }
+            val parsed = try {
+                when (val root = org.json.JSONTokener(body).nextValue()) {
+                    is JSONArray -> root
+                    is JSONObject -> root.optJSONArray("data") ?: root.optJSONArray("models") ?: JSONArray()
+                    else -> JSONArray()
+                }
+            } catch (e: Exception) {
+                return@withContext FetchResult(error = "Ошибка разбора ответа: ${e.message}")
+            }
+            val models = buildList {
+                for (i in 0 until parsed.length()) {
+                    when (val item = parsed.opt(i)) {
+                        is JSONObject -> item.optString("id").takeIf { it.isNotBlank() }?.let { add(it) }
+                        is String -> item.takeIf { it.isNotBlank() }?.let { add(it) }
                     }
-                }.distinct().sorted()
-            } catch (_: Exception) { emptyList() }
+                }
+            }.distinct().sorted()
+            if (models.isEmpty()) FetchResult(error = "Ответ /models пуст") else FetchResult(models)
+        } catch (e: Exception) {
+            FetchResult(error = e.message?.take(200) ?: "Сетевая ошибка")
         }
     }
 

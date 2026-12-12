@@ -29,6 +29,10 @@ fun ProvidersScreen(vm: MainViewModel) {
         }
         Spacer(Modifier.height(8.dp))
         Text("Для каждого укажите Base URL и API key. Модели подтягиваются автоматически.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        state.message?.let { msg ->
+            Text(msg, style = MaterialTheme.typography.bodySmall,
+                color = if (msg.startsWith("Не удалось")) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
+        }
         Spacer(Modifier.height(12.dp))
         LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             items(state.providers) { p ->
@@ -100,6 +104,10 @@ fun ModelsScreen(vm: MainViewModel) {
         }
     }
     val provider = state.providers.find { it.id == selectedProviderId }
+    LaunchedEffect(selectedProviderId) {
+        val p = provider ?: return@LaunchedEffect
+        if (p.models.isEmpty() && p.apiKey.isNotBlank()) vm.fetchModels(p)
+    }
     val results = state.results.associateBy { "${it.providerId}::${it.modelId}" }
     var menuOpen by remember { mutableStateOf(false) }
 
@@ -116,6 +124,10 @@ fun ModelsScreen(vm: MainViewModel) {
                     DropdownMenuItem(text = { Text(p.name) }, onClick = { selectedProviderId = p.id; menuOpen = false })
                 }
             }
+        }
+        state.message?.let { msg ->
+            Text(msg, style = MaterialTheme.typography.bodySmall,
+                color = if (msg.startsWith("Не удалось")) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
         }
         Spacer(Modifier.height(8.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

@@ -13,6 +13,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
 data class AppState(
+    val message: String? = null,
     val providers: List<Provider> = emptyList(),
     val results: List<ProbeResult> = emptyList(),
     val favorites: Set<String> = emptySet(),
@@ -79,9 +80,9 @@ class MainViewModel(private val context: Context, private val engine: ProbeEngin
     ): List<ModelInfo> {
         val known = results.associateBy { "${it.providerId}::${it.modelId}" }
         return providers.flatMap { p ->
-            val remote = known.values.filter { it.providerId == p.id }.map { it.modelId }
+            val measured = known.values.filter { it.providerId == p.id }.map { it.modelId }
             val custom = p.customModels.split(",").map { it.trim() }.filter { it.isNotBlank() }
-            (remote + custom).distinct().map { modelId ->
+            (p.models + measured + custom).distinct().map { modelId ->
                 val key = "${p.id}::$modelId"
                 ModelInfo(modelId, p.id, p.name, key in favorites, known[key])
             }
@@ -115,11 +116,16 @@ class MainViewModel(private val context: Context, private val engine: ProbeEngin
 
     fun fetchModels(p: Provider) {
         viewModelScope.launch {
-            val remote = engine.fetchModels(p)
-            val existing = p.customModels.split(",").map { it.trim() }.filter { it.isNotBlank() }
-            val merged = (existing + remote).distinct()
-            store.saveProviders(store.loadProviders().map { if (it.id == p.id) it.copy(customModels = merged.joinToString(",")) else it })
-            refresh()
+            _state.update { it.copy(message = "Загружаю /models с ${p.name}…") }
+            val res = engine.fetchModels(p)
+            val err = res.error
+            if (err != null) {
+                _state.update { it.copy(message = "Не удалось получить модели: $err") }
+            } else {
+                store.saveProviders(store.loadProviders().map { if (it.id == p.id) it.copy(models = res.models) else it })
+                _state.update { it.copy(message = "Загружено моделей: ${res.models.size}") }
+                refresh()
+            }
         }
     }
 

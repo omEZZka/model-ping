@@ -20,7 +20,14 @@ class ProbeWorker(
     params: WorkerParameters
 ) : CoroutineWorker(context, params) {
 
-    override suspend fun doWork(): Result {
+    override suspend fun doWork(): Result = try {
+        probe()
+    } catch (e: Exception) {
+        (applicationContext as? com.modelping.app.App)?.saveCrashLog("${java.util.Date()} [ProbeWorker]\n${e.stackTraceToString()}\n\n")
+        Result.failure()
+    }
+
+    private suspend fun probe(): Result {
         val store = Store(applicationContext)
         val engine = ProbeEngine()
         val settings = store.loadSettings()

@@ -60,7 +60,12 @@ object WidgetUpdater {
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
             views.setOnClickPendingIntent(R.id.widget_header, open)
-            views.setOnClickPendingIntent(R.id.widget_root, open)
+            val template = PendingIntent.getActivity(
+                context, 1,
+                Intent(context, MainActivity::class.java),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+            )
+            views.setPendingIntentTemplate(R.id.widget_list, template)
             manager.updateAppWidget(widgetId, views)
         }
     }

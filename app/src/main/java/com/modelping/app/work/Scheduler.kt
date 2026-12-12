@@ -15,17 +15,30 @@ object Scheduler {
         .build()
 
     /** Планирует периодический автопрозвон. intervalMinutes == null или auto=false -> только вручную. */
-    fun scheduleAuto(context: Context, intervalMinutes: Int?, auto: Boolean) {
+    fun scheduleAuto(context: Context, intervalMinutes: Int?, auto: Boolean, reset: Boolean = false) {
         val wm = WorkManager.getInstance(context)
-        wm.cancelUniqueWork(UNIQUE_AUTO)
-        if (!auto || intervalMinutes == null) return
+        if (!auto || intervalMinutes == null) {
+            wm.cancelUniqueWork(UNIQUE_AUTO)
+            return
+        }
         val req = PeriodicWorkRequestBuilder<ProbeWorker>(intervalMinutes.toLong(), TimeUnit.MINUTES)
             .setConstraints(constraints)
             .build()
-        wm.enqueueUniquePeriodicWork(UNIQUE_AUTO, ExistingPeriodicWorkPolicy.KEEP, req)
+        if (reset) {
+            // Ручной запуск сбрасывает таймер: пересоздаём периодическую задачу
+            wm.cancelUniqueWork(UNIQUE_AUTO)
+            wm.enqueueUniquePeriodicWork(UNIQUE_AUTO, ExistingPeriodicWorkPolicy.KEEP, req)
+        } else {
+            wm.enqueueUniquePeriodicWork(UNIQUE_AUTO, ExistingPeriodicWorkPolicy.KEEP, req)
+        }
     }
 
-    fun runNow(context: Context) {
+    fun cancelAll(context: Context) {
+        WorkManager.getInstance(context).cancelUniqueWork(UNIQUE_PROBE)
+        WorkManager.getInstance(context).cancelUniqueWork(UNIQUE_AUTO)
+    }
+
+    fun runNow(context: Context, intervalMinutes: Int?, auto: Boolean) {
         WorkManager.getInstance(context).enqueueUniqueWork(
             UNIQUE_PROBE,
             ExistingWorkPolicy.REPLACE,
@@ -35,6 +48,7 @@ object Scheduler {
                 .setInputData(workDataOf(KEY_MANUAL to true))
                 .build()
         )
+        scheduleAuto(context, intervalMinutes, auto, reset = true)
     }
 
     fun cancelManual(context: Context) {

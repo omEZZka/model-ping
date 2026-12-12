@@ -29,7 +29,7 @@ class WidgetFactory(private val context: Context) : RemoteViewsService.RemoteVie
             } else {
                 val ttft = r.ttftMs?.let { "${it}мс" } ?: "—"
                 val rate = r.tokPerSec?.let { "%.1f".format(it) } ?: "—"
-                val sym = if (r.status == "OK") "✓" else if (r.status == "WARN") "△" else "✗"
+                val sym = when (r.status) { "OK" -> "✓"; "WARN" -> "△"; else -> "✗" }
                 val color = when (r.status) {
                     "OK" -> Color.rgb(0x5E, 0xEA, 0xD4)
                     "WARN" -> Color.rgb(0xFF, 0xD6, 0x6E)
@@ -49,6 +49,7 @@ class WidgetFactory(private val context: Context) : RemoteViewsService.RemoteVie
         val rv = RemoteViews(context.packageName, R.layout.widget_row)
         rv.setTextViewText(R.id.widget_row_text, row?.line ?: "")
         rv.setTextColor(R.id.widget_row_text, row?.color ?: Color.WHITE)
+        rv.setOnClickFillInIntent(R.id.widget_row_text, android.content.Intent())
         return rv
     }
 

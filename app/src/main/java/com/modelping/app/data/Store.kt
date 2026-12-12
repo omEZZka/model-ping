@@ -95,7 +95,7 @@ class Store(context: Context) {
                 intervalMinutes = o.optInt("intervalMinutes", 30).coerceIn(15, 1440),
                 autoProbe = o.optBoolean("autoProbe", true),
                 stressTokens = o.optInt("stressTokens", 5000),
-                testTimeoutSec = o.optInt("testTimeoutSec", 120),
+                testTimeoutSec = o.optInt("testTimeoutSec", 600),
                 pauseSecBetweenModels = o.optInt("pauseSecBetweenModels", 2),
                 maxTokensCap = o.optInt("maxTokensCap", 8192)
             )

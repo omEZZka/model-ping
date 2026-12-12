@@ -62,14 +62,15 @@ data class ProbeResult(
     val totalTokens: Int?,
     val markersFound: Int,
     val error: String?,
-    val timestamp: Long
+    val timestamp: Long,
+    val fatal: Boolean = false
 )
 
 data class AppSettings(
     val intervalMinutes: Int = 30,
     val autoProbe: Boolean = true,
     val stressTokens: Int = 5000,
-    val testTimeoutSec: Int = 120,
+    val testTimeoutSec: Int = 600,
     val pauseSecBetweenModels: Int = 2,
     val maxTokensCap: Int = 8192
 )
@@ -126,6 +127,7 @@ class ProbeEngine {
         val startTime = System.nanoTime()
         return withContext(Dispatchers.IO) {
             val call = client.newCall(request)
+            call.timeout().timeout(settings.testTimeoutSec * 1000L, TimeUnit.MILLISECONDS)
             try {
                 val response = call.execute()
                 if (!response.isSuccessful) {
@@ -135,7 +137,8 @@ class ProbeEngine {
                         modelId, provider.id, provider.name, "FAIL",
                         null, null, null, 0,
                         "HTTP ${response.code}: ${errBody.ifBlank { response.message }}",
-                        System.currentTimeMillis()
+                        System.currentTimeMillis(),
+                        fatal = response.code in setOf(401, 402, 403, 429),
                     )
                 }
                 val respBody = response.body ?: run {
@@ -227,7 +230,8 @@ class ProbeEngine {
                 ProbeResult(
                     modelId, provider.id, provider.name, "FAIL",
                     null, null, null, 0, e.message?.take(200) ?: "NETWORK_ERROR",
-                    System.currentTimeMillis()
+                    System.currentTimeMillis(),
+                    fatal = e is java.net.UnknownHostException && false,
                 )
             }
         }
@@ -237,7 +241,8 @@ class ProbeEngine {
         providers: List<Provider>,
         favorites: Set<String>, // "providerId::modelId"
         settings: AppSettings,
-        onResult: (ProbeResult) -> Unit
+        onResult: (ProbeResult) -> Unit,
+        onProgress: (done: Int, total: Int, current: String?) -> Unit = { _, _, _ -> },
     ) {
         val targets = mutableListOf<Pair<Provider, String>>()
         for (p in providers.filter { it.enabled && it.apiKey.isNotBlank() }) {
@@ -248,14 +253,27 @@ class ProbeEngine {
         state.update { it.copy(isProbing = true, completed = 0, total = targets.size) }
         log("Начинаем прозвон: ${targets.size} моделей")
         var done = 0
+        var skipProvider: String? = null
         for ((provider, modelId) in targets) {
-            state.update { it.copy(probingModel = "$modelId @ ${provider.name}") }
+            if (skipProvider == provider.id) {
+                done++
+                onProgress(done, targets.size, null)
+                continue
+            }
+            val current = "$modelId @ ${provider.name}"
+            state.update { it.copy(probingModel = current) }
+            onProgress(done, targets.size, current)
             log("Тестируем $modelId @ ${provider.name}...")
             val result = probeModel(provider, modelId, settings)
             onResult(result)
             log("  → ${result.status} ttft=${result.ttftMs}ms tok/s=${result.tokPerSec?.let{"%.1f".format(it)}} tokens=${result.totalTokens} markers=${result.markersFound}/3 ${result.error ?: ""}")
+            if (result.fatal) {
+                skipProvider = provider.id
+                log("  ! Останавливаю ${provider.name}: ${result.error ?: "критическая ошибка"}")
+            }
             done++
             state.update { it.copy(completed = done) }
+            onProgress(done, targets.size, null)
             if (done < targets.size) delay(settings.pauseSecBetweenModels * 1000L)
         }
         state.update { it.copy(isProbing = false, probingModel = null) }
@@ -303,7 +321,7 @@ class ProbeEngine {
     private fun estimateTokens(text: String): Int = (text.length / 3).coerceAtLeast(0)
 }
 
-class StressTest(val prompt: String, val markers: List<String>) {
+class StressTest(val prompt: String, val markers: List<String>, val expectedTokens: Int = 5000) {
     fun check(text: String, tokens: Int, finishReason: String?): MarkerCheck {
         val found = markers.count { text.contains(it) }
         val startOk = markers.getOrNull(0)?.let { idx -> text.indexOf(idx).let { it in 0..200 } } ?: false
@@ -318,7 +336,7 @@ class StressTest(val prompt: String, val markers: List<String>) {
         return MarkerCheck(
             markersOk = found == 3 && startOk && midOk && endOk,
             found = found,
-            tokensOk = tokens >= 4000,
+            tokensOk = tokens >= (expectedTokens * 0.8).toInt(),
             finished = finished
         )
     }
@@ -340,7 +358,7 @@ class StressTest(val prompt: String, val markers: List<String>) {
 4. Рассказ должен закончиться ровно маркером «$end» в самом конце ответа, без ничего после него.
 5. Не сокращай текст, не пиши вывод/резюме в конце, не извиняйся за объём.
 """.trim()
-            return StressTest(prompt, listOf(start, mid, end))
+            return StressTest(prompt, listOf(start, mid, end), stressTokens)
         }
     }
 }

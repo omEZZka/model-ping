@@ -16,7 +16,7 @@ class LogicTest {
 
     @Test
     fun markersPassWhenAllPresent() {
-        val t = StressTest.create(100)
+        val t = StressTest.create(5000)
         val text = t.markers[0] + "\n" + "слово ".repeat(300) + "\n" + t.markers[1] + "\n" + "слово ".repeat(300) + "\n" + t.markers[2]
         val check = t.check(text, 5000, "stop")
         assertTrue(check.markersOk)
@@ -27,7 +27,7 @@ class LogicTest {
 
     @Test
     fun markersFailWhenMissing() {
-        val t = StressTest.create(100)
+        val t = StressTest.create(5000)
         val text = t.markers[0] + "\n" + "слово ".repeat(600)
         val check = t.check(text, 2000, "length")
         assertFalse(check.markersOk)

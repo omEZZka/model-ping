@@ -22,6 +22,8 @@ data class AppState(
     val engineLogs: List<String> = emptyList(),
     val isProbing: Boolean = false,
     val probingModel: String? = null,
+    val probeDone: Int = 0,
+    val probeTotal: Int = 0,
 )
 
 class MainViewModel(private val context: Context, private val engine: ProbeEngine) : ViewModel() {
@@ -39,14 +41,14 @@ class MainViewModel(private val context: Context, private val engine: ProbeEngin
                 }
             }
         }
-        // Наблюдение за прогрессом WorkManager (ручной запуск)
+        // Прогресс прозвона из WorkManager
         viewModelScope.launch {
-            androidx.work.WorkManager.getInstance(context)
-                .getWorkInfosByTagFlow(Scheduler.TAG_MANUAL)
-                .collect { infos ->
-                    val done = infos.any { it.state == androidx.work.WorkInfo.State.SUCCEEDED || it.state == androidx.work.WorkInfo.State.FAILED }
-                    if (done) _state.update { it.copy(probingModel = null) }
-                }
+            androidx.work.WorkManager.getInstance(context).getWorkInfosForUniqueWorkFlow(Scheduler.UNIQUE_PROBE)
+                .collect { infos -> applyWorkInfo(infos) }
+        }
+        viewModelScope.launch {
+            androidx.work.WorkManager.getInstance(context).getWorkInfosForUniqueWorkFlow(Scheduler.UNIQUE_AUTO)
+                .collect { infos -> applyWorkInfo(infos) }
         }
         // Живое обновление результатов, пока воркер работает в фоне
         viewModelScope.launch {
@@ -130,11 +132,33 @@ class MainViewModel(private val context: Context, private val engine: ProbeEngin
     }
 
     fun runNow() {
-        Scheduler.runNow(context)
-        // Ручной запуск сбрасывает таймер автопрозвона
         val s = store.loadSettings()
-        Scheduler.scheduleAuto(context, s.intervalMinutes, s.autoProbe)
+        Scheduler.runNow(context, s.intervalMinutes, s.autoProbe)
         _state.update { it.copy(probingModel = "запуск…") }
+    }
+
+    fun stopProbe() {
+        Scheduler.cancelAll(context)
+        _state.update { it.copy(probingModel = null, isProbing = false) }
+    }
+
+    private fun applyWorkInfo(infos: List<androidx.work.WorkInfo>) {
+        val running = infos.firstOrNull { it.state == androidx.work.WorkInfo.State.RUNNING }
+            ?: infos.firstOrNull { it.state == androidx.work.WorkInfo.State.ENQUEUED }
+        if (running == null) {
+            _state.update { it.copy(isProbing = false, probingModel = null) }
+            return
+        }
+        val progress = running.progress
+        val current = progress.getString("current")?.takeIf { it.isNotBlank() }
+        _state.update {
+            it.copy(
+                isProbing = running.state == androidx.work.WorkInfo.State.RUNNING,
+                probingModel = current,
+                probeDone = progress.getInt("done", 0),
+                probeTotal = progress.getInt("total", 0),
+            )
+        }
     }
 
     fun saveSettings(s: AppSettings) {

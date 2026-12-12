@@ -133,6 +133,9 @@ fun ModelsScreen(vm: MainViewModel) {
             onValueChange = { query = it },
             label = { Text("Поиск по модели или провайдеру") },
             singleLine = true,
+            trailingIcon = {
+                if (query.isNotEmpty()) TextButton(onClick = { query = "" }) { Text("×") }
+            },
             modifier = Modifier.fillMaxWidth(),
         )
         Spacer(Modifier.height(8.dp))
@@ -167,13 +170,26 @@ fun ModelsScreen(vm: MainViewModel) {
         }
         Spacer(Modifier.height(8.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(onClick = { vm.runNow() }, modifier = Modifier.weight(1f)) {
-                Text(if (state.probingModel != null) "Прозвон идёт…" else "Прозвонить сейчас")
+            if (state.isProbing || state.probingModel != null) {
+                Button(onClick = { vm.stopProbe() }, modifier = Modifier.weight(1f), colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)) {
+                    Text("Остановить прозвон")
+                }
+            } else {
+                Button(onClick = { vm.runNow() }, modifier = Modifier.weight(1f)) {
+                    Text("Прозвонить сейчас")
+                }
             }
             OutlinedButton(
                 onClick = { scope.launch { provider?.let { vm.fetchModels(it) } } },
                 enabled = provider != null
             ) { Text("Обновить") }
+        }
+        if (state.probingModel != null) {
+            Text(
+                "Прозвон: ${state.probingModel}${if (state.probeTotal > 0) " (${state.probeDone}/${state.probeTotal})" else ""}",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.primary,
+            )
         }
         Spacer(Modifier.height(8.dp))
         Text("Показано ${models.size} · избранных ${state.favorites.size}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -246,6 +262,7 @@ fun SettingsScreen(vm: MainViewModel) {
     var interval by remember(s.intervalMinutes) { mutableIntStateOf(s.intervalMinutes) }
     var auto by remember(s.autoProbe) { mutableStateOf(s.autoProbe) }
     var tokens by remember(s.stressTokens) { mutableIntStateOf(s.stressTokens) }
+    var timeout by remember(s.testTimeoutSec) { mutableIntStateOf(s.testTimeoutSec) }
 
     Column(Modifier.fillMaxSize().padding(16.dp)) {
         Text("Настройки", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
@@ -267,7 +284,9 @@ fun SettingsScreen(vm: MainViewModel) {
                 HorizontalDivider()
                 Text("Тест: ~$tokens токенов, маркеры START/MID/END", style = MaterialTheme.typography.bodySmall)
                 Slider(value = tokens.toFloat(), onValueChange = { tokens = it.toInt().coerceIn(1000, 16000) }, valueRange = 1000f..16000f, steps = 30)
-                Button(onClick = { vm.saveSettings(s.copy(autoProbe = auto, intervalMinutes = interval, stressTokens = tokens)); vm.scheduleAuto() }, Modifier.fillMaxWidth()) { Text("Сохранить и применить") }
+                Text("Таймаут на модель: $timeout с", style = MaterialTheme.typography.bodySmall)
+                Slider(value = timeout.toFloat(), onValueChange = { timeout = it.toInt() }, valueRange = 60f..1800f, steps = 57)
+                Button(onClick = { vm.saveSettings(s.copy(autoProbe = auto, intervalMinutes = interval, stressTokens = tokens, testTimeoutSec = timeout)); vm.scheduleAuto() }, Modifier.fillMaxWidth()) { Text("Сохранить и применить") }
             }
         }
         Spacer(Modifier.height(12.dp))

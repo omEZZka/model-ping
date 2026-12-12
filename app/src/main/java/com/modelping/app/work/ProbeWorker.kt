@@ -10,6 +10,7 @@ import androidx.core.app.NotificationCompat
 import androidx.work.CoroutineWorker
 import androidx.work.ForegroundInfo
 import androidx.work.WorkerParameters
+import androidx.work.workDataOf
 import com.modelping.app.MainActivity
 import com.modelping.app.R
 import com.modelping.app.data.ProbeEngine
@@ -45,14 +46,24 @@ class ProbeWorker(
         } catch (_: Exception) { /* без foreground — всё равно работаем */ }
 
         val priorResults = store.loadResults().toMutableList()
-        engine.probeAll(providers, favorites, settings) { result ->
-            synchronized(priorResults) {
-                priorResults.removeAll { it.modelId == result.modelId && it.providerId == result.providerId }
-                priorResults.add(result)
-                store.saveResults(priorResults)
-            }
-            WidgetUpdater.update(applicationContext)
-        }
+        engine.probeAll(
+            providers = providers,
+            favorites = favorites,
+            settings = settings,
+            onResult = { result ->
+                synchronized(priorResults) {
+                    priorResults.removeAll { it.modelId == result.modelId && it.providerId == result.providerId }
+                    priorResults.add(result)
+                    store.saveResults(priorResults)
+                }
+                WidgetUpdater.update(applicationContext)
+            },
+            onProgress = { done, total, current ->
+                setProgressAsync(
+                    workDataOf("done" to done, "total" to total, "current" to (current ?: ""))
+                )
+            },
+        )
         WidgetUpdater.update(applicationContext)
         return Result.success()
     }

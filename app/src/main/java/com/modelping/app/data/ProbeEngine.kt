@@ -1,0 +1,304 @@
+package com.modelping.app.data
+
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.*
+import okhttp3.*
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.*
+import java.io.*
+import java.text.SimpleDateFormat
+import java.util.*
+import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+
+// =========================== Модели данных ===========================
+
+data class Provider(
+    val id: String = UUID.randomUUID().toString(),
+    val name: String,
+    val baseUrl: String,
+    val apiKey: String = "",
+    val enabled: Boolean = true,
+    val customModels: String = ""
+) {
+    fun toJson() = JSONObject().apply {
+        put("id", id); put("name", name); put("baseUrl", baseUrl)
+        put("apiKey", apiKey); put("enabled", enabled); put("customModels", customModels)
+    }
+    companion object {
+        fun fromJson(o: JSONObject) = Provider(
+            id = o.optString("id", UUID.randomUUID().toString()),
+            name = o.optString("name"),
+            baseUrl = o.optString("baseUrl"),
+            apiKey = o.optString("apiKey"),
+            enabled = o.optBoolean("enabled", true),
+            customModels = o.optString("customModels")
+        )
+    }
+}
+
+data class ModelInfo(
+    val id: String,
+    val providerId: String,
+    val providerName: String,
+    val isFavorite: Boolean = false,
+    val lastResult: ProbeResult? = null
+)
+
+data class ProbeResult(
+    val modelId: String,
+    val providerId: String,
+    val providerName: String,
+    val status: String, // OK, WARN, FAIL
+    val ttftMs: Long?,
+    val tokPerSec: Double?,
+    val totalTokens: Int?,
+    val markersFound: Int,
+    val error: String?,
+    val timestamp: Long
+)
+
+data class AppSettings(
+    val intervalMinutes: Int = 30,
+    val autoProbe: Boolean = true,
+    val stressTokens: Int = 5000,
+    val testTimeoutSec: Int = 120,
+    val pauseSecBetweenModels: Int = 2,
+    val maxTokensCap: Int = 8192
+)
+
+// =========================== ProbeEngine ===========================
+
+class ProbeEngine {
+    private val client = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(300, TimeUnit.SECONDS)
+        .writeTimeout(30, TimeUnit.SECONDS)
+        .build()
+
+    val state = MutableStateFlow(AppState())
+
+    data class AppState(
+        val isProbing: Boolean = false,
+        val probingModel: String? = null,
+        val completed: Int = 0,
+        val total: Int = 0,
+        val logs: List<String> = emptyList()
+    )
+
+    private fun log(msg: String) {
+        val time = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
+        val line = "[$time] $msg"
+        state.update { it.copy(logs = (it.logs + line).takeLast(200)) }
+        android.util.Log.d("ProbeEngine", msg)
+    }
+
+    suspend fun probeModel(
+        provider: Provider,
+        modelId: String,
+        settings: AppSettings
+    ): ProbeResult {
+        val test = StressTest.create(settings.stressTokens)
+        val reqJson = JSONObject().apply {
+            put("model", modelId)
+            put("messages", JSONArray().apply {
+                put(JSONObject().apply { put("role", "user"); put("content", test.prompt) })
+            })
+            put("max_tokens", minOf(settings.maxTokensCap, settings.stressTokens + 100))
+            put("temperature", 0.7)
+            put("stream", true)
+            put("stream_options", JSONObject().apply { put("include_usage", true) })
+        }
+        val url = provider.baseUrl.trimEnd('/') + "/chat/completions"
+        val request = Request.Builder()
+            .url(url)
+            .addHeader("Authorization", "Bearer ${provider.apiKey}")
+            .post(reqJson.toString().toRequestBody("application/json".toMediaType()))
+            .build()
+
+        val startTime = System.currentTimeMillis()
+        return withContext(Dispatchers.IO) {
+            val call = client.newCall(request)
+            try {
+                val response = call.execute()
+                if (!response.isSuccessful) {
+                    val errBody = response.body?.string()?.take(300) ?: ""
+                    response.close()
+                    return@withContext ProbeResult(
+                        modelId, provider.id, provider.name, "FAIL",
+                        null, null, null, 0,
+                        "HTTP ${response.code}: ${errBody.ifBlank { response.message }}",
+                        System.currentTimeMillis()
+                    )
+                }
+                val reader = BufferedReader(InputStreamReader(response.body!!.byteStream()))
+                val sb = StringBuilder()
+                var firstTokenTime: Long? = null
+                var lastTokenTime: Long? = null
+                var tokenCount = 0
+                var usageTokens: Int? = null
+                var finishReason: String? = null
+
+                var line: String?
+                while (reader.readLine().also { line = it } != null) {
+                    val l = line!!
+                    if (!l.startsWith("data:")) continue
+                    val data = l.substring(5).trim()
+                    if (data == "[DONE]") break
+                    try {
+                        val json = JSONObject(data)
+                        json.optJSONObject("usage")?.let { u ->
+                            usageTokens = u.optInt("completion_tokens", 0).takeIf { it > 0 }
+                        }
+                        val choices = json.optJSONArray("choices") ?: continue
+                        if (choices.length() == 0) continue
+                        val choice = choices.getJSONObject(0)
+                        choice.optString("finish_reason").takeIf { it != "null" && it.isNotEmpty() }?.let { finishReason = it }
+                        val content = choice.optJSONObject("delta")?.optString("content")
+                            ?: choice.optJSONObject("message")?.optString("content") ?: ""
+                        if (content.isNotEmpty()) {
+                            val now = System.nanoTime()
+                            if (firstTokenTime == null) firstTokenTime = now
+                            lastTokenTime = now
+                            tokenCount++
+                            sb.append(content)
+                        }
+                    } catch (_: Exception) {}
+                }
+                response.close()
+
+                val text = sb.toString()
+                val totalTimeMs = System.currentTimeMillis() - startTime
+                val ttftMs = firstTokenTime?.let { (it - startTime * 1_000_000L) / 1_000_000L }
+                val actualTokens = usageTokens ?: estimateTokens(text)
+                val genTimeMs = if (firstTokenTime != null && lastTokenTime != null)
+                    (lastTokenTime!! - firstTokenTime!!) / 1_000_000L else 0L
+                val tokPerSec = if (genTimeMs > 100 && actualTokens > 0)
+                    (actualTokens * 1000.0 / genTimeMs) else null
+
+                val check = test.check(text, actualTokens, finishReason)
+                val status = when {
+                    check.markersOk && check.finished -> "OK"
+                    check.tokensOk -> "WARN"
+                    else -> "FAIL"
+                }
+                val error = when {
+                    !check.markersOk -> "MARKERS_MISSING (${check.found}/3)"
+                    !check.finished -> "NOT_FINISHED ($finishReason)"
+                    check.tokensOk && !check.finished -> "TRUNCATED ~$actualTokens"
+                    else -> null
+                }
+                ProbeResult(
+                    modelId, provider.id, provider.name, status,
+                    ttftMs?.coerceAtLeast(0), tokPerSec, actualTokens,
+                    check.found, error, System.currentTimeMillis()
+                )
+            } catch (e: Exception) {
+                call.cancel()
+                ProbeResult(
+                    modelId, provider.id, provider.name, "FAIL",
+                    null, null, null, 0, e.message?.take(200) ?: "NETWORK_ERROR",
+                    System.currentTimeMillis()
+                )
+            }
+        }
+    }
+
+    suspend fun probeAll(
+        providers: List<Provider>,
+        favorites: Set<String>, // "providerId::modelId"
+        settings: AppSettings,
+        onResult: (ProbeResult) -> Unit
+    ) {
+        val targets = mutableListOf<Pair<Provider, String>>()
+        for (p in providers.filter { it.enabled && it.apiKey.isNotBlank() }) {
+            val favModels = favorites.filter { it.startsWith("${p.id}::") }
+                .map { it.substringAfter("::") }
+            val all = (favModels + p.customModels.split(",").map { it.trim() }.filter { it.isNotEmpty() }).distinct()
+            for (m in all) targets.add(p to m)
+        }
+        state.update { it.copy(isProbing = true, completed = 0, total = targets.size) }
+        log("Начинаем прозвон: ${targets.size} моделей")
+        var done = 0
+        for ((provider, modelId) in targets) {
+            state.update { it.copy(probingModel = "$modelId @ ${provider.name}") }
+            log("Тестируем $modelId @ ${provider.name}...")
+            val result = probeModel(provider, modelId, settings)
+            onResult(result)
+            log("  → ${result.status} ttft=${result.ttftMs}ms tok/s=${result.tokPerSec?.let{"%.1f".format(it)}} tokens=${result.totalTokens} markers=${result.markersFound}/3 ${result.error ?: ""}")
+            done++
+            state.update { it.copy(completed = done) }
+            if (done < targets.size) delay(settings.pauseSecBetweenModels * 1000L)
+        }
+        state.update { it.copy(isProbing = false, probingModel = null) }
+        log("Прозвон завершён")
+    }
+
+    suspend fun fetchModels(provider: Provider): List<String> {
+        return withContext(Dispatchers.IO) {
+            val url = provider.baseUrl.trimEnd('/') + "/models"
+            val request = Request.Builder()
+                .url(url)
+                .addHeader("Authorization", "Bearer ${provider.apiKey}")
+                .build()
+            val response = client.newCall(request).execute()
+            if (!response.isSuccessful) { response.close(); return@withContext emptyList() }
+            val body = response.body?.string() ?: run { response.close(); return@withContext emptyList() }
+            response.close()
+            try {
+                val data = JSONObject(body).optJSONArray("data") ?: return@withContext emptyList()
+                buildList {
+                    for (i in 0 until data.length()) {
+                        data.optJSONObject(i)?.optString("id")?.takeIf { it.isNotEmpty() }?.let { add(it) }
+                    }
+                }.distinct().sorted()
+            } catch (_: Exception) { emptyList() }
+        }
+    }
+
+    private fun estimateTokens(text: String): Int = (text.length / 3).coerceAtLeast(0)
+}
+
+class StressTest(val prompt: String, val markers: List<String>) {
+    fun check(text: String, tokens: Int, finishReason: String?): MarkerCheck {
+        val found = markers.count { text.contains(it) }
+        val startOk = markers.getOrNull(0)?.let { idx -> text.indexOf(idx).let { it in 0..200 } } ?: false
+        val midOk = markers.getOrNull(1)?.let { idx ->
+            val p = text.indexOf(idx); p > text.length / 4 && p < text.length * 3 / 4
+        } ?: false
+        val endOk = markers.getOrNull(2)?.let { idx ->
+            val tail = if (text.length > 200) text.substring(text.length - 200) else text
+            tail.contains(idx)
+        } ?: false
+        val finished = finishReason == "stop" || finishReason == "end_turn"
+        return MarkerCheck(
+            markersOk = found == 3 && startOk && midOk && endOk,
+            found = found,
+            tokensOk = tokens >= 4000,
+            finished = finished
+        )
+    }
+
+    data class MarkerCheck(val markersOk: Boolean, val found: Int, val tokensOk: Boolean, val finished: Boolean)
+
+    companion object {
+        fun create(stressTokens: Int): StressTest {
+            val seed = (1000..9999).random()
+            val start = "START-$seed"
+            val mid = "MARK-$seed-OK"
+            val end = "END-$seed"
+            val prompt = """
+СТРОГО следуй инструкциям, это автоматический тест контекста:
+
+1. Ответ начни РОВНО с маркера «$start» (без кавычек и без пояснений до него).
+2. Дальше напиши связный художественный рассказ примерно на $stressTokens токенов (5000 токенов — это около 3800 слов, пиши длинно, много абзацев, диалогов и описаний).
+3. Ровно в середине рассказа (примерно после половины текста) вставь отдельным абзацем маркер «$mid».
+4. Рассказ должен закончиться ровно маркером «$end» в самом конце ответа, без ничего после него.
+5. Не сокращай текст, не пиши вывод/резюме в конце, не извиняйся за объём.
+""".trim()
+            return StressTest(prompt, listOf(start, mid, end))
+        }
+    }
+}

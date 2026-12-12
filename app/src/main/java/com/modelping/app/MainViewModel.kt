@@ -1,0 +1,135 @@
+package com.modelping.app
+
+import android.content.Context
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
+import com.modelping.app.data.*
+import com.modelping.app.work.Scheduler
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+
+data class AppState(
+    val providers: List<Provider> = emptyList(),
+    val results: List<ProbeResult> = emptyList(),
+    val favorites: Set<String> = emptySet(),
+    val settings: AppSettings = AppSettings(),
+    val models: List<ModelInfo> = emptyList(),
+    val engineLogs: List<String> = emptyList(),
+    val isProbing: Boolean = false,
+    val probingModel: String? = null,
+)
+
+class MainViewModel(private val context: Context, private val engine: ProbeEngine) : ViewModel() {
+    private val store = Store(context)
+    private val _state = MutableStateFlow(AppState())
+    val state: StateFlow<AppState> = _state.asStateFlow()
+
+    init {
+        refresh()
+        viewModelScope.launch {
+            engine.state.collect { s ->
+                _state.update {
+                    it.copy(isProbing = s.isProbing, probingModel = s.probingModel, engineLogs = s.logs)
+                }
+            }
+        }
+        // Живое обновление результатов, пока воркер работает в фоне
+        viewModelScope.launch {
+            while (true) {
+                kotlinx.coroutines.delay(4000)
+                refresh()
+            }
+        }
+    }
+
+    private fun refresh() {
+        _state.update {
+            val providers = store.loadProviders()
+            val favorites = store.loadFavorites()
+            val results = store.loadResults()
+            val models = buildModelList(providers, favorites, results)
+            AppState(
+                providers = providers,
+                results = results,
+                favorites = favorites,
+                settings = store.loadSettings(),
+                models = models,
+            )
+        }
+    }
+
+    private fun buildModelList(
+        providers: List<Provider>,
+        favorites: Set<String>,
+        results: List<ProbeResult>
+    ): List<ModelInfo> {
+        val known = results.associateBy { "${it.providerId}::${it.modelId}" }
+        return providers.flatMap { p ->
+            val remote = known.values.filter { it.providerId == p.id }.map { it.modelId }
+            val custom = p.customModels.split(",").map { it.trim() }.filter { it.isNotBlank() }
+            (remote + custom).distinct().map { modelId ->
+                val key = "${p.id}::$modelId"
+                ModelInfo(modelId, p.id, p.name, key in favorites, known[key])
+            }
+        }
+    }
+
+    fun saveProvider(p: Provider) {
+        val list = store.loadProviders().filterNot { it.id == p.id } + p
+        store.saveProviders(list)
+        refresh()
+        viewModelScope.launch { fetchModels(p) }
+    }
+
+    fun deleteProvider(id: String) {
+        store.saveProviders(store.loadProviders().filterNot { it.id == id })
+        store.saveFavorites(store.loadFavorites().filterNot { it.startsWith("$id::") }.toSet())
+        refresh()
+    }
+
+    fun toggleProvider(id: String) {
+        val list = store.loadProviders().map { if (it.id == id) it.copy(enabled = !it.enabled) else it }
+        store.saveProviders(list)
+        refresh()
+    }
+
+    fun toggleFavorite(key: String) {
+        val fav = store.loadFavorites()
+        store.saveFavorites(if (key in fav) fav - key else fav + key)
+        refresh()
+    }
+
+    fun fetchModels(p: Provider) {
+        viewModelScope.launch {
+            val remote = engine.fetchModels(p)
+            val existing = p.customModels.split(",").map { it.trim() }.filter { it.isNotBlank() }
+            val merged = (existing + remote).distinct()
+            store.saveProviders(store.loadProviders().map { if (it.id == p.id) it.copy(customModels = merged.joinToString(",")) else it })
+            refresh()
+        }
+    }
+
+    fun runNow() {
+        Scheduler.runNow(context)
+        _state.update { it.copy(probingModel = "запуск…") }
+    }
+
+    fun saveSettings(s: AppSettings) {
+        store.saveSettings(s)
+        refresh()
+    }
+
+    fun scheduleAuto() {
+        val s = store.loadSettings()
+        Scheduler.scheduleAuto(context, s.intervalMinutes, s.autoProbe)
+    }
+
+    class Factory(private val ctx: Context, private val engine: ProbeEngine) : ViewModelProvider.Factory {
+        @Suppress("UNCHECKED_CAST")
+        override fun <T : ViewModel> create(c: Class<T>) = MainViewModel(ctx.applicationContext, engine) as T
+    }
+}

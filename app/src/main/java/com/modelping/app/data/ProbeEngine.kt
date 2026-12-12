@@ -63,7 +63,9 @@ data class ProbeResult(
     val markersFound: Int,
     val error: String?,
     val timestamp: Long,
-    val fatal: Boolean = false
+    val fatal: Boolean = false,
+    val httpCode: Int? = null,
+    val retryAfterMs: Long? = null
 )
 
 data class AppSettings(
@@ -101,94 +103,145 @@ class ProbeEngine {
         android.util.Log.d("ProbeEngine", msg)
     }
 
+    private data class Attempt(val stream: Boolean, val includeUsage: Boolean, val maxTokens: Int)
+
+    /**
+     * Прозвон модели с деградацией запроса: если провайдер отвечает 400/422/503 на
+     * stream_options или большой max_tokens, пробуем более совместимые варианты.
+     */
     suspend fun probeModel(
         provider: Provider,
         modelId: String,
         settings: AppSettings
-    ): ProbeResult {
+    ): ProbeResult = withContext(Dispatchers.IO) {
         val test = StressTest.create(settings.stressTokens)
+        val attempts = listOf(
+            Attempt(stream = true, includeUsage = true, maxTokens = minOf(settings.maxTokensCap, settings.stressTokens + 100)),
+            Attempt(stream = true, includeUsage = false, maxTokens = minOf(settings.maxTokensCap, settings.stressTokens + 100)),
+            Attempt(stream = true, includeUsage = false, maxTokens = minOf(settings.maxTokensCap, maxOf(2048, settings.stressTokens / 2))),
+            Attempt(stream = false, includeUsage = false, maxTokens = minOf(settings.maxTokensCap, maxOf(2048, settings.stressTokens / 2))),
+        )
+        var last: ProbeResult? = null
+        for ((index, attempt) in attempts.withIndex()) {
+            val result = performRequest(provider, modelId, settings, test, attempt)
+            last = result
+            if (result.fatal) return@withContext result
+            val retryable = result.error != null && (
+                result.httpCode == null || result.httpCode in setOf(400, 404, 405, 408, 409, 422, 425, 429, 500, 502, 503, 504, 529)
+            )
+            if (!retryable) return@withContext result
+            if (index < attempts.lastIndex) {
+                val wait = result.retryAfterMs?.coerceIn(500L, 15_000L) ?: (1200L * (index + 1))
+                delay(wait)
+            }
+        }
+        last ?: ProbeResult(modelId, provider.id, provider.name, "FAIL", null, null, null, 0, "Нет попыток", System.currentTimeMillis())
+    }
+
+    private suspend fun performRequest(
+        provider: Provider,
+        modelId: String,
+        settings: AppSettings,
+        test: StressTest,
+        attempt: Attempt,
+    ): ProbeResult {
         val reqJson = JSONObject().apply {
             put("model", modelId)
             put("messages", JSONArray().apply {
                 put(JSONObject().apply { put("role", "user"); put("content", test.prompt) })
             })
-            put("max_tokens", minOf(settings.maxTokensCap, settings.stressTokens + 100))
+            put("max_tokens", attempt.maxTokens)
             put("temperature", 0.7)
-            put("stream", true)
-            put("stream_options", JSONObject().apply { put("include_usage", true) })
+            put("stream", attempt.stream)
+            if (attempt.includeUsage) put("stream_options", JSONObject().apply { put("include_usage", true) })
         }
         val url = provider.baseUrl.trimEnd('/') + "/chat/completions"
         val request = Request.Builder()
             .url(url)
             .addHeader("Authorization", "Bearer ${provider.apiKey}")
+            .addHeader("Accept", if (attempt.stream) "text/event-stream, application/json" else "application/json")
+            .addHeader("User-Agent", "ModelPing/1.1 (Android)")
             .post(reqJson.toString().toRequestBody("application/json".toMediaType()))
             .build()
 
         val startTime = System.nanoTime()
-        return withContext(Dispatchers.IO) {
-            val call = client.newCall(request)
-            call.timeout().timeout(settings.testTimeoutSec * 1000L, TimeUnit.MILLISECONDS)
-            try {
-                val response = call.execute()
+        val call = client.newCall(request)
+        call.timeout().timeout(settings.testTimeoutSec * 1000L, TimeUnit.MILLISECONDS)
+        return try {
+            call.execute().use { response ->
                 if (!response.isSuccessful) {
-                    val errBody = response.body?.string()?.take(300) ?: ""
-                    response.close()
-                    return@withContext ProbeResult(
+                    val errBody = response.body?.string()?.take(300).orEmpty()
+                    val retryAfter = response.header("Retry-After")?.toLongOrNull()?.times(1000)
+                    return@use ProbeResult(
                         modelId, provider.id, provider.name, "FAIL",
                         null, null, null, 0,
                         "HTTP ${response.code}: ${errBody.ifBlank { response.message }}",
                         System.currentTimeMillis(),
-                        fatal = response.code in setOf(401, 402, 403, 429),
+                        fatal = response.code in setOf(401, 402, 403),
+                        httpCode = response.code,
+                        retryAfterMs = retryAfter,
                     )
                 }
-                val respBody = response.body ?: run {
-                    response.close()
-                    return@withContext ProbeResult(modelId, provider.id, provider.name, "FAIL", null, null, null, 0, "Пустое тело ответа", System.currentTimeMillis())
-                }
-                val reader = BufferedReader(InputStreamReader(respBody.byteStream()))
+                val respBody = response.body ?: return@use ProbeResult(
+                    modelId, provider.id, provider.name, "FAIL",
+                    null, null, null, 0, "Пустое тело ответа", System.currentTimeMillis()
+                )
+
                 val sb = StringBuilder()
                 var rawAll = ""
                 var firstTokenTime: Long? = null
                 var lastTokenTime: Long? = null
-                var tokenCount = 0
                 var usageTokens: Int? = null
                 var finishReason: String? = null
 
-                var line: String?
-                var sawSse = false
-                while (reader.readLine().also { line = it } != null) {
-                    val l = line!!
-                    rawAll = (if (rawAll.isBlank()) "" else rawAll) + l
-                    if (!l.startsWith("data:")) continue
-                    val data = l.substring(5).trim()
-                    sawSse = true
-                    if (data == "[DONE]") break
+                if (attempt.stream) {
+                    val reader = BufferedReader(InputStreamReader(respBody.byteStream()))
+                    var line: String?
+                    var sawSse = false
+                    while (reader.readLine().also { line = it } != null) {
+                        val l = line!!
+                        rawAll += l
+                        if (!l.startsWith("data:")) continue
+                        val data = l.substring(5).trim()
+                        sawSse = true
+                        if (data == "[DONE]") break
+                        try {
+                            val json = JSONObject(data)
+                            json.optJSONObject("usage")?.let { u ->
+                                usageTokens = u.optInt("completion_tokens", 0).takeIf { it > 0 }
+                            }
+                            val choices = json.optJSONArray("choices") ?: continue
+                            if (choices.length() == 0) continue
+                            val choice = choices.getJSONObject(0)
+                            choice.optString("finish_reason").takeIf { it != "null" && it.isNotEmpty() }?.let { finishReason = it }
+                            val delta = choice.optJSONObject("delta")
+                            val content = delta?.optString("content")
+                                ?: choice.optJSONObject("message")?.optString("content") ?: ""
+                            val reasoning = delta?.optString("reasoning_content") ?: ""
+                            if (content.isNotEmpty() || reasoning.isNotEmpty()) {
+                                val now = System.nanoTime()
+                                if (firstTokenTime == null) firstTokenTime = now
+                                lastTokenTime = now
+                                sb.append(content)
+                            }
+                        } catch (_: Exception) {}
+                    }
+                    if (!sawSse && sb.isEmpty() && rawAll.isNotBlank()) {
+                        try {
+                            val json = JSONObject(rawAll)
+                            json.optJSONObject("usage")?.let { u -> usageTokens = u.optInt("completion_tokens", 0).takeIf { it > 0 } }
+                            val choices = json.optJSONArray("choices")
+                            if (choices != null && choices.length() > 0) {
+                                val c = choices.getJSONObject(0)
+                                c.optString("finish_reason").takeIf { it.isNotEmpty() && it != "null" }?.let { finishReason = it }
+                                sb.append(c.optJSONObject("message")?.optString("content") ?: "")
+                            }
+                        } catch (_: Exception) {}
+                    }
+                } else {
+                    val raw = respBody.string()
                     try {
-                        val json = JSONObject(data)
-                        json.optJSONObject("usage")?.let { u ->
-                            usageTokens = u.optInt("completion_tokens", 0).takeIf { it > 0 }
-                        }
-                        val choices = json.optJSONArray("choices") ?: continue
-                        if (choices.length() == 0) continue
-                        val choice = choices.getJSONObject(0)
-                        choice.optString("finish_reason").takeIf { it != "null" && it.isNotEmpty() }?.let { finishReason = it }
-                        val content = choice.optJSONObject("delta")?.optString("content")
-                            ?: choice.optJSONObject("message")?.optString("content") ?: ""
-                        if (content.isNotEmpty()) {
-                            val now = System.nanoTime()
-                            if (firstTokenTime == null) firstTokenTime = now
-                            lastTokenTime = now
-                            tokenCount++
-                            sb.append(content)
-                        }
-                    } catch (_: Exception) {}
-                }
-                response.close()
-
-                if (!sawSse && sb.isEmpty() && rawAll.isNotBlank()) {
-                    // Провайдер проигнорировал stream и вернул обычный JSON
-                    try {
-                        val json = JSONObject(rawAll)
+                        val json = JSONObject(raw)
                         json.optJSONObject("usage")?.let { u -> usageTokens = u.optInt("completion_tokens", 0).takeIf { it > 0 } }
                         val choices = json.optJSONArray("choices")
                         if (choices != null && choices.length() > 0) {
@@ -196,15 +249,21 @@ class ProbeEngine {
                             c.optString("finish_reason").takeIf { it.isNotEmpty() && it != "null" }?.let { finishReason = it }
                             sb.append(c.optJSONObject("message")?.optString("content") ?: "")
                         }
-                    } catch (_: Exception) {}
+                    } catch (_: Exception) {
+                        return@use ProbeResult(
+                            modelId, provider.id, provider.name, "FAIL",
+                            null, null, null, 0, "Не JSON в ответе: ${raw.take(120)}", System.currentTimeMillis()
+                        )
+                    }
                 }
 
                 val text = sb.toString()
-                val totalTimeMs = (System.nanoTime() - startTime) / 1_000_000
-                val ttftMs = firstTokenTime?.let { (it - startTime) / 1_000_000L }
+                val endTime = System.nanoTime()
+                val totalTimeMs = (endTime - startTime) / 1_000_000
+                val ttftMs = firstTokenTime?.let { (it - startTime) / 1_000_000L } ?: totalTimeMs
                 val actualTokens = usageTokens ?: estimateTokens(text)
                 val genTimeMs = if (firstTokenTime != null && lastTokenTime != null)
-                    (lastTokenTime!! - firstTokenTime!!) / 1_000_000L else 0L
+                    (lastTokenTime!! - firstTokenTime!!) / 1_000_000L else totalTimeMs
                 val tokPerSec = if (genTimeMs > 100 && actualTokens > 0)
                     (actualTokens * 1000.0 / genTimeMs) else null
 
@@ -215,9 +274,10 @@ class ProbeEngine {
                     else -> "FAIL"
                 }
                 val error = when {
+                    text.isBlank() -> "Пустой ответ"
                     !check.markersOk -> "MARKERS_MISSING (${check.found}/3)"
-                    !check.finished -> "NOT_FINISHED ($finishReason)"
-                    check.tokensOk && !check.finished -> "TRUNCATED ~$actualTokens"
+                    !check.finished -> "NOT_FINISHED (${finishReason ?: "нет"})"
+                    !check.tokensOk -> "TRUNCATED ~$actualTokens"
                     else -> null
                 }
                 ProbeResult(
@@ -225,15 +285,14 @@ class ProbeEngine {
                     ttftMs?.coerceAtLeast(0), tokPerSec, actualTokens,
                     check.found, error, System.currentTimeMillis()
                 )
-            } catch (e: Exception) {
-                call.cancel()
-                ProbeResult(
-                    modelId, provider.id, provider.name, "FAIL",
-                    null, null, null, 0, e.message?.take(200) ?: "NETWORK_ERROR",
-                    System.currentTimeMillis(),
-                    fatal = e is java.net.UnknownHostException && false,
-                )
             }
+        } catch (e: Exception) {
+            call.cancel()
+            ProbeResult(
+                modelId, provider.id, provider.name, "FAIL",
+                null, null, null, 0, e.message?.take(200) ?: "NETWORK_ERROR",
+                System.currentTimeMillis()
+            )
         }
     }
 

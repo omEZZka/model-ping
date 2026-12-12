@@ -11,6 +11,8 @@ import androidx.work.CoroutineWorker
 import androidx.work.ForegroundInfo
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import com.modelping.app.MainActivity
 import com.modelping.app.R
 import com.modelping.app.data.ProbeEngine
@@ -22,11 +24,13 @@ class ProbeWorker(
     params: WorkerParameters
 ) : CoroutineWorker(context, params) {
 
-    override suspend fun doWork(): Result = try {
-        probe()
-    } catch (e: Exception) {
-        (applicationContext as? com.modelping.app.App)?.saveCrashLog("${java.util.Date()} [ProbeWorker]\n${e.stackTraceToString()}\n\n")
-        Result.failure()
+    override suspend fun doWork(): Result = LOCK.withLock {
+        try {
+            probe()
+        } catch (e: Exception) {
+            (applicationContext as? com.modelping.app.App)?.saveCrashLog("${java.util.Date()} [ProbeWorker]\n${e.stackTraceToString()}\n\n")
+            Result.failure()
+        }
     }
 
     private suspend fun probe(): Result {
@@ -92,5 +96,6 @@ class ProbeWorker(
     private companion object {
         const val CHANNEL_ID = "modelping_probe"
         const val NOTIFICATION_ID = 1
+        val LOCK = Mutex()
     }
 }
